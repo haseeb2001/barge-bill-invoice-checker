@@ -1,0 +1,105 @@
+barge_line: Pelican River Towing Co
+customer: Bayou Ridge Group
+
+locations:
+  origins:
+    riverbend:   {name: Riverbend Quarry,  aliases: [Riverbend Qry, "Cape Girardeau, MO"]}
+    ohio_valley: {name: Ohio Valley Stone, aliases: [Ohio Valley Stn, "Paducah, KY"]}
+  destinations:
+    gulf_terminal: {name: Gulf Terminal Dock, aliases: ["Cameron, LA"]}
+    river_road:    {name: River Road Dock,    aliases: ["Burnside, LA"]}
+    tensas:        {name: Tensas Landing,     aliases: ["Waterproof, LA"]}
+
+freight:                      # Contract 1.1
+  min_billed_tons: "1500"
+  routes:
+    - {origin: riverbend,   dest: gulf_terminal, rate_per_ton: "18.40"}
+    - {origin: ohio_valley, dest: gulf_terminal, rate_per_ton: "19.85"}
+    - {origin: riverbend,   dest: river_road,    rate_per_ton: "16.65"}
+    - {origin: riverbend,   dest: tensas,        rate_per_ton: "12.90"}
+
+fuel_escalator:               # Contract 1.2
+  base_price: "2.50"
+  gallons_per_ton: {riverbend: "1.75", ohio_valley: "1.40"}
+  price_month: load_date
+  rate_decimals: 2            # round the per-ton rate, then multiply by tons
+  rounding: half_up           # call
+  floor_zero: true
+  index:
+    series_id: EMD_EPD2D_PTE_R30_DPG
+    name: Gulf Coast No 2 Diesel Retail Prices
+    frequency: monthly
+
+time_counting:
+  day_hours: 24               # call: 24-hour blocks from placement, as invoices show
+  part_day_is_full: true
+
+demurrage:                    # Contract 1.3
+  free_days: 8                # origin and destination combined
+  rate_per_day: "300"
+  sundays_use_free_time: true
+  holidays_use_free_time: false
+  holidays_charged_after_free_time: false
+
+storage:                      # Contract 1.4
+  free_days: 0
+  rate_per_day: "400"
+  starts: fleet_in
+  ends: dock_placement
+
+holidays:
+  - 2026-05-25
+  - 2026-07-04
+  - 2026-09-07
+
+invoice_types:
+  FR: freight
+  DA: demurrage
+  DS: storage
+  CM: credit_memo
+
+jobs:                         # keyed by barge contract number
+  "51207":                    # Contract 2.1
+    job: "3108.002"
+    name: Sabine Pass
+    client_contract: time_and_materials
+    idle_time: {billable: true, markup: "0.10", notice_required: false}
+    fuel: {method: escalator_pass_through, markup: "0.10"}
+    cost_basis: contract_amount_owed
+  "51219":                    # Contract 2.2
+    job: "3115.006"
+    name: Ascension
+    client_contract: unit_price
+    idle_time:
+      billable: true
+      markup: "0"
+      notice_required: true
+      notice_days: 7          # calendar days after destination release
+      notice_file: ../data/notices_ascension.csv  # relative to this YAML
+    fuel:
+      method: monthly_band
+      base_price_p1: "4.90"
+      band: "0.05"
+      gallons_per_ton: "1.60"
+      price_month: freight_invoice_date
+      tons: billed_tons
+      cap_tons: "40000"
+      cap_start: 2026-06-01
+      cap_counts_zero_months: true   # call
+    cost_basis: contract_amount_owed # call
+  "51233":                    # Contract 2.3
+    job: "3120.001"
+    name: Tensas
+    client_contract: lump_sum
+    idle_time: {billable: false}
+    fuel: {method: none}
+
+settled_rules:                # from the brief
+  count_each_invoice_once: true
+  credit_memo_reduces_named_invoice: true
+  no_pdf: {amount: unknown, bill_client: false}
+
+dashboard:
+  default_from: 2026-06-01
+  default_to: 2026-08-31
+  month_basis: invoice_date

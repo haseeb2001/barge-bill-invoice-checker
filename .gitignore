@@ -1,0 +1,5 @@
+temp/*
+.env
+/data/diesel_index_*.csv
+!/data/diesel_index_2026.csv
+*__pycache__*
