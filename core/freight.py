@@ -67,9 +67,10 @@ def fuel_escalator_lines(invoice, index, config):
     base = D(rules["base_price"])
     minimum = D(config["freight"]["min_billed_tons"])
     rate_precision = Decimal(1).scaleb(-rules["rate_decimals"])
-    factor = None
+    factor = origin_name = None
     try:
         origin = location_key(config, "origins", invoice.get("origin") or "")
+        origin_name = config["locations"]["origins"][origin]["name"]
         gallons = rules["gallons_per_ton"].get(origin)
         if gallons is not None:
             factor = D(gallons)
@@ -91,7 +92,6 @@ def fuel_escalator_lines(invoice, index, config):
             rate = (max(price - base, Decimal(0)) * factor).quantize(rate_precision, rounding=ROUND_HALF_UP)
             charge = freight_charge(tons, rate)
             if line["rate"] != rate:
-                origin_name = config["locations"]["origins"][origin]["name"]
                 issues.append(
                     f"Printed fuel escalator rate ${line['rate']:,.2f}/ton. Contract rate ${rate:,.2f}/ton "
                     f"using the {month} EIA index of ${price:f}/gal and {origin_name}'s {factor:.2f} gal/ton factor."
@@ -106,6 +106,7 @@ def fuel_escalator_lines(invoice, index, config):
             "index_price": price,
             "base_price": base,
             "fuel_factor": factor,
+            "fuel_origin": origin_name,
             "contract_rate": rate,
             "contract_tons": tons,
             "contract_charge": charge,

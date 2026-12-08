@@ -48,3 +48,26 @@ def charge_line_reason(line):
             unit = "day" if days == 1 else "days"
             return f"{days} billable {unit} at ${rate:,.2f}/day."
     return "Matches contract."
+
+
+def review_charge_line(charge, line):
+    """Return the payable printed charge and the evidence behind it."""
+    billed = line["amount"]
+    source = line["source_line"]
+    if line in charge["duplicate_lines"]:
+        original = charge["repeat_matches"][source]["original"]
+        return Decimal(0), f"Duplicate charge already billed on {original}."
+    if memo := charge["credit_memos"].get(source):
+        return billed, f"Duplicate charge covered by credit memo {memo}."
+    expected = line[charge["amount_field"]]
+    if charge["status"] == "Needs review" or expected is None:
+        return None, charge_line_reason(line) if line["issues"] else "Charge needs verification."
+    expected -= line.get("overlap_cost", 0)
+    if expected < billed:
+        reason = charge_line_reason(line) if line["issues"] else "Billed amount exceeds the contract charge."
+        return expected, reason
+    if line["issues"]:
+        return billed, f"No overcharge. {charge_line_reason(line)}"
+    if expected > billed:
+        return billed, "Billed amount is below the contract charge."
+    return billed, charge_line_reason(line)

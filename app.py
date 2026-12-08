@@ -7,16 +7,17 @@ from hashlib import sha256
 from io import BytesIO, StringIO
 from pathlib import Path
 
+import pandas as pd
 import pdfplumber
 import streamlit as st
 
 from core.ap_export import AP_DISCREPANCIES, MISSING_EVIDENCE, ap_only_invoice_amounts, check_ap_references, load_ap
-from core.charges import charge_line_reason
+from core.charges import charge_line_reason, review_charge_line
 from core.client_billing import client_line_cost, summarize_client_billing
-from core.client_fuel import summarize_client_fuel
+from core.client_fuel import client_fuel_band, summarize_client_fuel
 from core.config import DATA_DIR, D, load_config
 from core.dashboard import (
-    charge_totals, combine_charge_totals, duplicate_billed_total, group_invoice_charges,
+    charge_totals, combine_charge_totals, group_invoice_charges,
     sum_known_invoice_amounts, summarize_dashboard,
 )
 from core.demurrage import demurrage_lines, index_by_barge
@@ -218,6 +219,49 @@ def show_notice_upload():
             st.error(error)
         override = st.session_state.get("ascension_notice_override")
         st.caption(f"Using {override[0]}" if override else "Using bundled notices")
+
+
+def show_contract_rules(config):
+    with st.expander("Contract rules"):
+        locations = config.get("locations", {})
+        origins = locations.get("origins", {})
+        if freight := config.get("freight"):
+            st.markdown("**Freight**")
+            st.caption(f"Minimum billed weight is {D(freight['min_billed_tons']):,} tons per barge.")
+            destinations = locations["destinations"]
+            st.dataframe([
+                {
+                    "Route": f"{origins[route['origin']]['name']} → {destinations[route['dest']]['name']}",
+                    "USD/ton": f"{D(route['rate_per_ton']):.2f}",
+                }
+                for route in freight["routes"]
+            ], hide_index=True)
+
+        if fuel := config.get("fuel_escalator"):
+            st.markdown("**Fuel escalator**")
+            st.caption(f"Use the load-month EIA diesel index less {D(fuel['base_price']):.2f} USD/gal, then apply the origin factor.")
+            st.dataframe([
+                {"Origin": origins[origin]["name"], "Gal/ton": f"{D(factor):.2f}"}
+                for origin, factor in fuel["gallons_per_ton"].items()
+            ], hide_index=True)
+
+        time_charges = [
+            {"Charge": label, "Free days": rules["free_days"], "USD/day": f"{D(rules['rate_per_day']):.2f}"}
+            for label in ("Demurrage", "Storage") if (rules := config.get(label.lower()))
+        ]
+        if time_charges:
+            st.markdown("**Demurrage and storage**")
+            st.dataframe(time_charges, hide_index=True)
+            clock = config["time_counting"]
+            partial = "Partial blocks count as full days." if clock["part_day_is_full"] else "Only full blocks count."
+            st.caption(f"Time is counted in {clock['day_hours']}-hour blocks. {partial}")
+            if demurrage := config.get("demurrage"):
+                sunday = "use" if demurrage["sundays_use_free_time"] else "are excluded from"
+                holiday = "use" if demurrage["holidays_use_free_time"] else "are excluded from"
+                charged = "are charged" if demurrage["holidays_charged_after_free_time"] else "are excluded from charges"
+                st.caption(f"For demurrage, Sundays {sunday} free time. Holidays {holiday} free time and {charged} after free time ends.")
+                if holidays := config.get("holidays"):
+                    st.caption("Contract holidays · " + ", ".join(f"{date.fromisoformat(str(day)):%b %d, %Y}" for day in holidays))
 
 
 def show_ap_export_details(invoices, selected_months):
@@ -622,8 +666,13 @@ def month_label(month):
     return date.fromisoformat(f"{month}-01").strftime("%B %Y")
 
 
+def toggle_dispute_workspace():
+    st.session_state["review_section"] = "Disputes" if st.session_state["show_dispute_details"] else "Dashboard"
+    st.session_state["headline_detail"] = None
+
+
 def show_dashboard(
-    charge_rows, ap_invoices, ap_booked, selected_months, breakdown,
+    charge_rows, ap_invoices, selected_months, breakdown,
     pdf_amounts, ap_only_amounts, jobs, client_billing,
 ):
     st.subheader("Dashboard")
@@ -649,12 +698,13 @@ def show_dashboard(
         total.caption(f"{len(pdf_amounts) - pdf_count} PDF totals unavailable")
     total.button(
         "View billed invoices", key="view_billed_invoices",
-        on_click=st.session_state.update, args=({"headline_detail": "billed"},),
+        on_click=st.session_state.update,
+        args=({"review_section": "Invoices", "invoice_charge_type": "Billed sources", "headline_detail": None},),
         disabled=not (pdf_amounts or ap_only_amounts),
     )
     dispute.metric("To dispute", format_usd(combined["dispute_total"]))
     dispute.caption(f"{len(disputed)} {'invoice' if len(disputed) == 1 else 'invoices'}")
-    dispute.toggle("Review disputes", key="show_dispute_details")
+    dispute.toggle("Review disputes", key="show_dispute_details", on_change=toggle_dispute_workspace)
     cannot_check.metric("Can’t check", format_usd(ap_only_billed if ap_invoices is not None else None))
     if ap_invoices is not None:
         count = len(ap_only_amounts)
@@ -681,29 +731,17 @@ def show_dashboard(
         "View client breakdown", key="view_client_breakdown", on_click=st.session_state.update,
         args=({
             "review_section": "Client billing", "client_billing_contract": None,
-            "client_billing_month": None, "headline_detail": None, "show_dispute_details": False,
+            "client_billing_month": None, "headline_detail": None,
         },),
         disabled=not client_rows,
     )
 
-    ap_summary = summarize_dashboard([], ap_booked, date.min, date.max)
-    ap_total = ap_summary["ap_billed"]
-    calculated_total = combined["owed"]
-    difference = ap_total - calculated_total if ap_total is not None and calculated_total is not None else None
     with breakdown.expander("Charge breakdown"):
-        pdf_col, contract_col, ap_col, difference_col = st.columns(4)
+        pdf_col, contract_col = st.columns(2)
         pdf_col.metric("Total billed · uploaded PDFs", format_usd(pdf_billed if pdf_count else None))
-        contract_col.metric("Total calculated · checked charges", format_usd(calculated_total))
+        contract_col.metric("Owed per contract", format_usd(combined["owed"]))
         if combined["checked_count"] < combined["pdf_count"]:
             contract_col.caption(f"{combined['checked_count']} of {combined['pdf_count']} charge groups checked")
-        ap_col.metric("Total Pelican billed · AP export", format_usd(ap_total))
-        difference_col.metric("Total difference · AP − calculated", format_usd(difference))
-        if not selected_months:
-            ap_col.caption("All months by AP invoice date")
-        if ap_total is not None:
-            ap_col.caption(f"{ap_summary['ap_count']} unique invoices, including signed credits")
-        if difference is not None:
-            difference_col.caption("AP can include invoices without a checked PDF.")
         for invoice_type, (label, _, _) in CHARGE_CHECKS.items():
             show_charge_metrics(label, summaries[invoice_type], ap_invoices)
     return summaries
@@ -737,6 +775,20 @@ def calculate_ascension_billing(charge_rows, job, evidence):
     return {"rows": rows, "pending": pending}
 
 
+def client_billing_rule(job):
+    idle, fuel = job["idle_time"], job["fuel"]
+    if job["client_contract"] == "lump_sum":
+        return "Lump sum. No pass-through charges."
+    if fuel["method"] == "monthly_band":
+        _, lower, upper = client_fuel_band(fuel)
+        return (f"Idle time needs notice within {idle['notice_days']} days of destination release. "
+                f"Fuel band ${lower:.3f}–${upper:.3f}/gal, {D(fuel['cap_tons']):,.0f}-ton cap.")
+    idle_markup, fuel_markup = D(idle["markup"]), D(fuel["markup"])
+    if idle_markup == fuel_markup:
+        return f"Eligible idle time and fuel escalator at cost plus {idle_markup:.0%}."
+    return f"Idle time at cost plus {idle_markup:.0%}. Fuel escalator at cost plus {fuel_markup:.0%}."
+
+
 def show_monthly_client_billing(jobs, months, client_billing):
     jobs = {
         contract: job for contract, job in jobs.items()
@@ -766,11 +818,13 @@ def show_monthly_client_billing(jobs, months, client_billing):
             "Client job": f"{job['name']} · {job['job']}",
             **amounts,
             "Total": job_total,
+            "Billing rule": client_billing_rule(job),
         })
     rows.append({
         "Client job": "Total",
         **{label: format_usd(monthly_totals.get(month)) for label, month in month_columns.items()},
         "Total": format_usd(sum(monthly_totals.values()) if monthly_totals else None),
+        "Billing rule": "",
     })
     contracts = [*jobs, None]
     actions = {
@@ -790,16 +844,21 @@ def show_monthly_client_billing(jobs, months, client_billing):
                 "client_billing_contract": contract,
                 "client_billing_month": month,
                 "headline_detail": None,
-                "show_dispute_details": False,
                 "client_grid_version": version + 1,
             })
 
         def select_amount():
             cells = st.session_state[grid_key]["selection"]["cells"]
             if cells and (cell := tuple(cells[0])) in actions:
+                st.session_state["client_breakdown_picker"] = cell
                 open_amount(cell)
 
-        st.dataframe(rows, hide_index=True, key=grid_key, selection_mode="single-cell", on_select=select_amount)
+        styled = pd.DataFrame(rows).style.format(
+            lambda amount: f"{amount} ›" if amount.startswith("$") else amount,
+            subset=[*month_columns, "Total"],
+        )
+        st.caption("Select an amount marked › to see its charges and source invoices.")
+        st.dataframe(styled, hide_index=True, key=grid_key, selection_mode="single-cell", on_select=select_amount)
         picker, action = st.columns([3, 1], vertical_alignment="bottom")
         selected = picker.selectbox(
             "Client and month", list(actions), index=None, key="client_breakdown_picker",
@@ -807,7 +866,7 @@ def show_monthly_client_billing(jobs, months, client_billing):
             placeholder="Choose a client amount",
         )
         action.button(
-            "Open details", key="open_client_amount", on_click=open_amount,
+            "Open billing details", key="open_client_amount", on_click=open_amount,
             args=(selected,), disabled=selected is None,
         )
     else:
@@ -825,8 +884,9 @@ def show_client_billing(contract, jobs, client_billing, month):
         return
     if job:
         st.caption(f"{job['name']} · Job {job['job']} · Contract {contract}")
-    if contract == ASCENSION_CONTRACT:
-        st.caption("Demurrage and storage require a timely trip notice. Fuel uses the freight invoice month’s EIA price.")
+        st.caption(client_billing_rule(job).replace("$", r"\$"))
+        if job["fuel"]["method"] == "monthly_band":
+            st.caption("Fuel uses the freight invoice month’s EIA price.")
     if month:
         st.caption(month_label(month))
         st.button(
@@ -835,7 +895,6 @@ def show_client_billing(contract, jobs, client_billing, month):
         )
     if job and job.get("client_contract") == "lump_sum":
         st.metric("Total to bill client", "$0.00")
-        st.info("Lump-sum contract. Invoice charges do not pass through to the client.")
         return
     results = client_billing.items() if contract is None else [(contract, client_billing.get(contract, {}))]
     rows, pending = [], 0
@@ -864,7 +923,7 @@ def show_client_billing(contract, jobs, client_billing, month):
         markup.caption(f"Markup rate · {next(iter(rates)):.2%}")
     total.metric("Total to bill client", format_usd(sum(row["client_total"] for row in rows)))
     st.caption("Markup is rounded to cents on each monthly charge subtotal.")
-    st.caption("Select a charge subtotal to review its source lines and PDFs.")
+    st.caption("Select Review to see the source lines and PDFs for a charge subtotal.")
     show_review_table([{"client_charge": row} for row in rows], [
         {
             "Invoice month": month_label(row["month"]),
@@ -884,7 +943,7 @@ def show_batch_charges(rows, label):
         return
     st.subheader(f"{label} by invoice")
     pdf_count = sum("review_id" in row for row in rows)
-    st.caption(f"{pdf_count} uploaded PDFs with {label.lower()} charges. Select a row to open its review.")
+    st.caption(f"{pdf_count} uploaded PDFs with {label.lower()} charges. Select Review to open an invoice.")
     charge_label = "base freight" if label == FREIGHT_TYPE else label.lower()
     if label == FREIGHT_TYPE:
         st.caption("Base freight subtotals cover transportation lines only.")
@@ -919,24 +978,22 @@ def show_batch_charges(rows, label):
 
 
 def show_review_table(rows, display_rows, key):
-    version_key = f"{key}_table_version"
-    version = st.session_state.get(version_key, 0)
-    table_key = f"{key}_invoice_table_{version}"
+    click_key = f"{key}_review_click"
 
     def select_invoice():
-        selected = st.session_state[table_key]["selection"]["rows"]
-        if selected and 0 <= selected[0] < len(rows):
+        click = st.session_state[click_key]
+        if click is not None and 0 <= click["row"] < len(rows):
             st.session_state.pop("open_pdf_preview", None)
-            st.session_state["invoice_review_to_open"] = rows[selected[0]]
-            # Clear the selection so the same invoice can be opened after closing the modal.
-            st.session_state[version_key] = version + 1
+            st.session_state["invoice_review_to_open"] = rows[click["row"]]
 
     st.dataframe(
-        display_rows,
+        [{"Action": "Review", **row} for row in display_rows],
         hide_index=True,
-        key=table_key,
-        selection_mode="single-row",
-        on_select=select_invoice,
+        key=f"{key}_invoice_table",
+        column_config={"Action": st.column_config.ButtonColumn(
+            width=30, type="primary", key=click_key, on_click=select_invoice,
+            help="Open the details for this row.",
+        )},
     )
 
 
@@ -985,7 +1042,7 @@ def show_dispute_details(charge_rows, summaries):
     st.metric("Dispute table total", format_usd(total))
     if entries:
         entries.sort(key=lambda entry: entry[0] if entry[0] is not None else Decimal("-1"), reverse=True)
-        st.caption("Select a flagged charge to see its calculation and highlighted PDF rows.")
+        st.caption("Select Review to see the calculation and highlighted PDF rows.")
         show_review_table(
             [{**row, "pdf_charges": pdf_charges[row["review_id"]]} for _, row, _ in entries],
             [display for _, _, display in entries],
@@ -1013,7 +1070,8 @@ def document_review_row(review, status):
 def show_billed_sources(detail, reviews, pdf_amounts, ap_invoices, ap_only_amounts, invoice_groups):
     ap_only = detail == "ap_only"
     st.subheader("AP-only invoices" if ap_only else "Total Pelican billed · invoice records")
-    st.button("Close invoice details", on_click=st.session_state.update, args=({"headline_detail": None},))
+    if ap_only:
+        st.button("Close invoice details", on_click=st.session_state.update, args=({"headline_detail": None},))
     rows, display = [], []
     if not ap_only:
         by_pdf = {next(iter(group.values()))["review_id"]: group for group in invoice_groups}
@@ -1095,67 +1153,79 @@ def describe_matching_invoices(matches):
     return ", ".join(f"{number} ({invoice_date:%Y-%m-%d}, {filename})" for number, invoice_date, filename in matches)
 
 
-def show_invoice_overview(invoice_groups, ap_invoices):
+def invoice_review_amounts(invoice, charges):
+    totals = [charge_totals(charge) for charge in charges.values()]
+    disputes = [dispute for _, dispute in totals if dispute is not None]
+    dispute = sum(disputes, Decimal(0)) if disputes else None
+    billed = invoice["invoice_total"]
+    if billed is not None:
+        billed -= sum((line["amount"] for charge in charges.values() for line in charge["credited_duplicates"]), Decimal(0))
+    fully_checked = (
+        billed is not None and dispute is not None and all(owed is not None for owed, _ in totals)
+        and not any(charge["invoice_total_issue"] for charge in charges.values())
+    )
+    return billed, billed - dispute if fully_checked else None, dispute if fully_checked or dispute else None
+
+
+def show_invoice_overview(invoice_groups):
     st.subheader("By invoice")
-    rows, display = [], []
-    compared = []
+    entries = []
     for charges in invoice_groups:
         invoice = next(iter(charges.values()))
-        totals = [charge_totals(charge) for charge in charges.values()]
-        checked = [owed for owed, _ in totals if owed is not None]
-        disputes = [dispute for _, dispute in totals if dispute is not None]
-        calculated = sum(checked) if checked else None
-        dispute = sum(disputes) if disputes else None
-        if any(charge["duplicate_lines"] for charge in charges.values()):
-            status = "Duplicate charge"
-        elif any(has_charge_issue(charge) for charge in charges.values()) or len(checked) < len(charges):
-            status = "Needs review" if len(checked) < len(charges) else "Possible issue"
+        billed, owed, dispute = invoice_review_amounts(invoice, charges)
+
+        if dispute:
+            status = "Dispute · duplicate charge" if any(charge["duplicate_lines"] for charge in charges.values()) else "Dispute"
+        elif owed is None or any(has_charge_issue(charge) for charge in charges.values()):
+            status = "Needs review"
+        elif any(charge["credited_duplicates"] for charge in charges.values()):
+            status = "Duplicate charge covered by credit memo"
+        elif any(charge["repeat_matches"] for charge in charges.values()):
+            status = "Matching charge kept"
         else:
-            status = "Duplicate credited" if any(charge["credit_memos"] for charge in charges.values()) else "Matches contract"
-        rows.append({"invoice": invoice, "charges": charges})
-        display_row = {
+            status = "Matches contract"
+        entries.append((dispute or Decimal(0), {"invoice": invoice, "charges": charges}, {
             "Invoice number": invoice["number"],
             "Invoice date": invoice["date"],
-            "PDF": invoice["filename"],
-            "Billed total": format_usd(invoice["invoice_total"]),
-            "Calculated · checked charges": format_usd(calculated),
-            "Dispute · provisional": format_usd(dispute),
-            "Matching charge lines": sum(len(charge["repeat_matches"]) for charge in charges.values()),
-            "Duplicate charges": format_usd(sum(duplicate_billed_total(charge) for charge in charges.values())),
+            "Billed total": format_usd(billed),
+            "Owed": format_usd(owed),
+            "Dispute": format_usd(dispute),
             "Status": status,
-        }
-        if ap_invoices is not None:
-            ap_entry = ap_invoices.get(invoice["number"])
-            ap_total = difference = None
-            conflicting_totals = False
-            if ap_entry is not None:
-                totals = set(ap_entry.get("entry_totals", {}).values())
-                conflicting_totals = len(totals) > 1
-                if not conflicting_totals and ap_entry["total"].is_finite():
-                    ap_total = ap_entry["total"]
-                    if calculated is not None and len(checked) == len(charges):
-                        difference = ap_total - calculated
-                        compared.append((ap_total, calculated))
-            display_row["AP InvTotal"] = "Conflicting totals" if conflicting_totals else format_usd(ap_total)
-            display_row["AP InvTotal − calculated"] = format_usd(difference)
-        display.append(display_row)
-    if not rows:
+            "PDF": invoice["filename"],
+        }))
+    if not entries:
         st.info("No uploaded invoices in this view.")
         return
-    if compared:
-        ap_total = sum(amount for amount, _ in compared)
-        calculated_total = sum(amount for _, amount in compared)
-        ap_col, calculated_col, difference_col = st.columns(3)
-        ap_col.metric("AP InvTotal · compared", format_usd(ap_total))
-        calculated_col.metric("Calculated · compared", format_usd(calculated_total))
-        difference_col.metric("AP InvTotal − calculated", format_usd(ap_total - calculated_total))
-    if ap_invoices is not None:
-        st.caption(
-            f"AP comparison covers {len(compared)} of {len(rows)} invoices in this view. "
-            "A difference requires a matching AP total and a complete contract calculation."
-        )
-    st.caption("Select an invoice to see its charges and PDF.")
-    show_review_table(rows, display, "invoice_overview")
+    entries.sort(key=lambda entry: entry[0], reverse=True)
+    st.caption(
+        "Billed totals reflect credits applied to each invoice. Owed shows the payable amount for fully checked invoices. "
+        "Select Review to see the charges and PDF."
+    )
+    show_review_table([row for _, row, _ in entries], [display for _, _, display in entries], "invoice_overview")
+
+
+def show_ap_invoice_comparison(invoice_groups, ap_invoices):
+    rows = []
+    for charges in invoice_groups:
+        invoice = next(iter(charges.values()))
+        entry = ap_invoices.get(invoice["number"])
+        if entry is None:
+            continue
+        conflicting = len(set(entry.get("entry_totals", {}).values())) > 1
+        ap_total = entry["total"] if not conflicting and entry["total"].is_finite() else None
+        contract_amounts = [charge_totals(charge)[0] for charge in charges.values()]
+        contract_total = sum(contract_amounts, Decimal(0)) if all(amount is not None for amount in contract_amounts) else None
+        difference = ap_total - contract_total if ap_total is not None and contract_total is not None else None
+        rows.append({
+            "Invoice number": invoice["number"],
+            "AP InvTotal": "Conflicting totals" if conflicting else format_usd(ap_total),
+            "Owed per contract": format_usd(contract_total),
+            "AP InvTotal − calculated": format_usd(difference),
+        })
+    if rows:
+        with st.expander("AP totals compared with contract amounts"):
+            st.caption("Differences are shown for matched invoices with a complete contract check and a single AP total.")
+            st.dataframe(rows, hide_index=True)
 
 
 def show_barge_overview(invoice_groups):
@@ -1183,6 +1253,7 @@ def show_barge_overview(invoice_groups):
         rows.append({"barge": barge, "lines": entries})
         display.append({
             "Barge": barge,
+            "Contract number": ", ".join(sorted({charge["contract"] for _, charge, _ in entries if charge["contract"]})) or "—",
             **{
                 f"{label} billed": format_usd(billed.get(label))
                 for label in (FREIGHT_TYPE, FUEL_ESCALATOR, "Demurrage", STORAGE_TYPE)
@@ -1193,50 +1264,78 @@ def show_barge_overview(invoice_groups):
     if not rows:
         st.info("No barge charge lines in this view.")
         return
-    st.caption("Select a barge to see its charge lines and source PDFs. Disputes include duplicate charges and positive differences on other checked lines.")
+    st.caption("Select Review to see a barge’s charge lines and source PDFs. Disputes include duplicate charges and positive differences on other checked lines.")
     st.caption("Exact matches are checked across all uploaded invoices, including months outside this view.")
     show_review_table(rows, display, "barge_overview")
 
 
 def show_combined_invoice_review(invoice, charges):
-    st.caption(" · ".join(value for value in (invoice["number"], invoice["filename"]) if value))
+    heading = [invoice["number"], invoice["filename"]]
+    if len(charges) == 1:
+        heading.extend(charges)
+    st.caption(" · ".join(filter(None, heading)))
     if invoice["ocr_pages"]:
         st.caption("OCR extracted this invoice. Use the source PDF to verify the text.")
-    pdf = st.container()
-    st.dataframe([
-        {
-            "Charge": label,
-            "Billed": format_usd(charge["printed_total"]),
-            "Calculated": format_usd(charge_totals(charge)[0]),
-            "Status": "Duplicate charge" if charge["duplicate_lines"] else charge["status"],
-        }
-        for label, charge in charges.items()
-    ], hide_index=True)
-    accepted_lines = [
-        {"Charge": label, "Barge": line["barge"], "Reason": charge_line_reason(line)}
-        for label, charge in charges.items() if label != FUEL_ESCALATOR and charge["status"] != "Needs review"
-        for line in charge["checked_lines"] if line["Satisfied"] and not line["issues"] and line not in charge["duplicate_lines"]
-        and line["source_line"] not in charge["credit_memos"]
-    ]
-    if accepted_lines:
-        st.dataframe(accepted_lines, hide_index=True)
+    billed, owed, dispute = invoice_review_amounts(invoice, charges)
+    billed_col, owed_col, dispute_col, pdf_button = st.columns(4, vertical_alignment="center")
+    billed_col.metric("Billed", format_usd(billed))
+    owed_col.metric("Owed", format_usd(owed))
+    dispute_col.metric("Dispute", format_usd(dispute))
+    show_invoice_group_issues(invoice, charges.values(), button_area=pdf_button)
+
+    entries = []
+    line_disputes = Decimal(0)
     for label, charge in charges.items():
-        for line in charge["issue_lines"]:
-            st.markdown(f"**{label} · Barge {line['barge']}**")
-            if label != FUEL_ESCALATOR:
-                show_charge_comparison(line, charge["invoice_type"])
-        if label == FUEL_ESCALATOR:
-            with st.expander("Fuel escalator calculation"):
-                show_fuel_calculation(charge["fuel"])
-    with pdf:
-        show_invoice_group_issues(invoice, charges.values())
+        for line in charge["checked_lines"]:
+            billed = line["amount"]
+            owed, reason = review_charge_line(charge, line)
+            if line["source_line"] in charge["credit_memos"]:
+                billed = owed = Decimal(0)
+                status = "Credit applied"
+            elif owed is None:
+                status = "Needs review"
+            elif billed > owed:
+                status = "Dispute"
+            elif line["issues"]:
+                status = "Needs review"
+            else:
+                status = "Accept"
+            difference = billed - owed if owed is not None else None
+            line_disputes += difference or 0
+            priority = {"Dispute": 0, "Needs review": 1}.get(status, 2)
+            entries.append((priority, label, line, charge["invoice_type"], {
+                **({"Charge": label} if len(charges) > 1 else {}),
+                "Barge": line["barge"],
+                "Billed": format_usd(billed),
+                "Owed": format_usd(owed),
+                "Dispute": format_usd(difference),
+                "Status": status,
+                "Reason": reason,
+            }))
+    if not entries:
+        st.info("No charge lines were extracted from this invoice.")
+        return
+
+    entries.sort(key=lambda entry: (entry[0], entry[2]["source_line"]))
+    st.dataframe([display for _, _, _, _, display in entries], hide_index=True)
+    if any(charge["credited_duplicates"] for charge in charges.values()):
+        st.caption("Billed amounts reflect applied credit memos.")
+    if dispute is not None and line_disputes != dispute:
+        st.caption("The invoice dispute total accounts for offsets within each charge type.")
+    for priority, label, line, invoice_type, _ in entries:
+        if priority < 2:
+            with st.expander(f"{label} calculation · {line['barge']} · extracted line {line['source_line']}"):
+                show_charge_comparison(line, FUEL_ESCALATOR if label == FUEL_ESCALATOR else invoice_type)
 
 
-def show_invoice_group_issues(invoice, charges):
+def show_invoice_group_issues(invoice, charges, *, button_area=None):
     repeats = {source: match for charge in charges for source, match in charge["repeat_matches"].items()}
     issues = [line for charge in charges for line in charge["issue_lines"]]
-    lines = [line for charge in charges for line in charge["checked_lines"]]
-    show_pdf_issues({**invoice, "repeat_matches": repeats}, issues, repeat_lines=lines)
+    entries = [(charge, line) for charge in charges for line in charge["checked_lines"]]
+    show_pdf_issues(
+        {**invoice, "repeat_matches": repeats}, issues, repeat_lines=[line for _, line in entries],
+        button_area=button_area, charge_entries=entries,
+    )
 
 
 def show_barge_review(barge, entries):
@@ -1244,6 +1343,7 @@ def show_barge_review(barge, entries):
     st.dataframe([
         {
             "Invoice number": charge["number"],
+            "Contract number": charge["contract"] or "—",
             "Invoice date": charge["date"],
             "PDF": charge["filename"],
             "Charge": label,
@@ -1293,10 +1393,10 @@ def show_grouped_charge_pdf(entries, key):
     }
     if invoice["ocr_pages"]:
         st.caption("OCR extracted this invoice. Use the source PDF to verify the text.")
-    show_pdf_issues(invoice, issues, repeat_lines=lines, preview_lines=lines)
+    show_pdf_issues(invoice, issues, repeat_lines=lines, preview_lines=lines, charge_entries=selected)
 
 
-def show_pdf_issues(row, lines, repeat_lines=None, preview_lines=None, extraction=None):
+def show_pdf_issues(row, lines, repeat_lines=None, preview_lines=None, extraction=None, *, button_area=None, charge_entries=None):
     if upload_issues := row.get("upload_issues"):
         st.warning(" ".join(upload_issues))
     if lines:
@@ -1319,7 +1419,11 @@ def show_pdf_issues(row, lines, repeat_lines=None, preview_lines=None, extractio
             f"Kept invoice: {match['original']}."
         )
     highlights = {line["source_line"]: line for line in (preview_lines if preview_lines is not None else [*lines, *repeats])}
-    show_pdf_on_request(row, list(highlights.values()), extraction=extraction)
+    entries = charge_entries if charge_entries is not None else [(row, line) for line in row["checked_lines"]]
+    show_pdf_on_request(
+        row, list(highlights.values()), extraction=extraction, button_area=button_area,
+        charge_entries=[(charge, line) for charge, line in entries if line["source_line"] in highlights],
+    )
 
 
 def show_client_fuel_sources(billing):
@@ -1527,14 +1631,64 @@ def show_fuel_calculation(fuel):
     )
 
 
-def show_pdf_on_request(row, lines, extraction=None):
+def show_disputed_contract_checks(entries):
+    checks = []
+    for charge, line in entries:
+        owed, reason = review_charge_line(charge, line)
+        amount = line["amount"]
+        if owed is None or owed >= amount:
+            continue
+        kind = FUEL_ESCALATOR if charge.get("fuel_only") else CHARGE_CHECKS[charge["invoice_type"]][0]
+        rate = line["contract_rate"]
+        if line in charge["duplicate_lines"]:
+            rule = reason
+        elif kind == FUEL_ESCALATOR:
+            price, base, factor = line["index_price"], line["base_price"], line["fuel_factor"]
+            if price <= base:
+                calculation = f"The EIA price of ${price:f}/gal was at or below the ${base:.2f}/gal base, so the rate is $0.00/ton."
+            else:
+                calculation = f"(${price:f} − ${base:.2f}) × {factor:.2f} = ${rate:.2f}/ton after rounding."
+            rule = (f"{line['index_month']} load month, {line['fuel_origin']} factor {factor:.2f} gal/ton. "
+                    f"{calculation} The invoice shows ${line['rate']:.2f}/ton and {line['billed_tons']:,.2f} billed tons. "
+                    f"The contract uses {line['contract_tons']:,.2f} tons.")
+        elif kind == FREIGHT_TYPE:
+            rule = (f"Use the greater of {line['actual_tons']:,.2f} actual tons and {line['minimum_tons']:,.2f} minimum tons. "
+                    f"{line['calculated_billed_tons']:,.2f} tons × ${rate:.2f}/ton. "
+                    f"The invoice shows {line['billed_tons']:,.2f} tons at ${line['rate']:.2f}/ton.")
+        else:
+            overlap = line.get("demurrage_overlap")
+            days = overlap["net_days"] if overlap else line["calculated_net_days"]
+            printed_days = line["days"] if kind == STORAGE_TYPE else line["net_days"]
+            rule = (f"{line['contract_free_days']} free days allowed. {days} billable days × ${rate:.2f}/day. "
+                    f"The invoice shows {printed_days} billable days at ${line['rate']:.2f}/day.")
+            if overlap:
+                rule += f" Demurrage starts at Fleet Out on storage invoice {overlap['invoice']} to avoid overlapping charges."
+            for day, leg, calendar_rule, treatment in line.get("calendar_adjustments", ()):
+                if treatment.startswith("Excluded"):
+                    rule += f" {day:%b %d} ({leg.lower()} {calendar_rule.lower()}) was {treatment.lower()}."
+        checks.append((charge["contract"], kind, line["barge"], rule, amount, owed))
+
+    if checks:
+        with st.container(border=True):
+            st.markdown("#### Contract check")
+            for contract, kind, barge, rule, amount, owed in checks:
+                st.markdown(f"**Contract {contract} · {kind} · {barge}**")
+                st.markdown(rule.replace("$", r"\$"))
+                st.caption(
+                    f"Printed {format_usd(amount)} · Owed {format_usd(owed)} · Dispute {format_usd(amount - owed)}"
+                    .replace("$", r"\$")
+                )
+
+
+def show_pdf_on_request(row, lines, extraction=None, *, button_area=None, charge_entries=()):
     key = f"pdf_preview_{row['review_id']}"
     is_open = st.session_state.get("open_pdf_preview") == key
-    st.button(
+    (button_area if button_area is not None else st).button(
         "Hide PDF" if is_open else "View PDF", key=key, on_click=st.session_state.update,
         args=({"open_pdf_preview": None if is_open else key},),
     )
     if is_open:
+        show_disputed_contract_checks(charge_entries)
         show_invoice_pdf(row, lines)
         if extraction is not None:
             show_extraction(extraction)
@@ -1576,7 +1730,21 @@ def show_charge_comparison(line, invoice_type):
     if error := line.get("calculation_error"):
         st.warning(error)
 
-    if invoice_type == FREIGHT_TYPE:
+    if invoice_type == FUEL_ESCALATOR:
+        comparison = [
+            ("Load date", line["load_date"], None),
+            ("EIA month", None, line["index_month"]),
+            ("EIA price per gallon", None, line["index_price"]),
+            ("Base price per gallon", None, format_usd(line["base_price"])),
+            ("Fuel factor (gal/ton)", None, line["fuel_factor"]),
+            ("Actual tons", line["actual_tons"], line["actual_tons"]),
+            ("Billed tons", line["billed_tons"], line["contract_tons"]),
+            ("Rate per ton", format_usd(line["rate"]), format_usd(line["contract_rate"])),
+            ("Charge", format_usd(line["amount"]), format_usd(line["contract_charge"])),
+        ]
+        printed_quantity, quantity_label = line["billed_tons"], "billed tons"
+        printed_math = freight_charge(printed_quantity, line["rate"])
+    elif invoice_type == FREIGHT_TYPE:
         st.caption(f"{line['origin'] or 'Origin unavailable'} → {line['destination'] or 'Destination unavailable'}")
         comparison = [
             ("Actual tons", line["actual_tons"], line["actual_tons"]),
@@ -1602,7 +1770,7 @@ def show_charge_comparison(line, invoice_type):
             ("Free days (printed / contract allowance)", line["free_days"], line.get("contract_free_days")),
         ]
         printed_quantity, quantity_label, amount_field = line["net_days"], "net days", "calculated_demurrage"
-    if invoice_type != FREIGHT_TYPE:
+    if invoice_type not in (FREIGHT_TYPE, FUEL_ESCALATOR):
         comparison.extend([
             ("Free days used", None, line.get("free_days_used")),
             (quantity_label.capitalize(), printed_quantity, line["calculated_net_days"]),
@@ -1640,17 +1808,33 @@ def show_charge_comparison(line, invoice_type):
 
 
 def show_invoice_upload(reviews):
-    st.subheader("Upload invoice PDFs")
     files = st.file_uploader(
-        "Upload invoice PDFs",
-        type=["pdf"],
-        accept_multiple_files=True,
-        key="invoice_uploads",
-        label_visibility="collapsed",
+        "Upload invoice PDFs", type=["pdf"], accept_multiple_files=True, key="invoice_uploads",
     )
     if st.button("Add invoices", type="primary", disabled=not files, use_container_width=True):
         add_invoices(files, reviews)
-    st.caption(f"{len(reviews)} invoice PDF{'s' if len(reviews) != 1 else ''} available for review")
+    with st.expander("View invoices (add/remove)"):
+        st.caption(f"{len(reviews)} invoice PDF{'s' if len(reviews) != 1 else ''} available for review")
+        if reviews:
+            references = {
+                key: invoice_pdf_reference(review)[:2]
+                for key, review in reviews.items()
+            }
+            ordered = sorted(references, key=lambda key: (references[key][0] or "", references[key][1]))
+            table_key = sha256(repr(ordered).encode()).hexdigest()
+            rows = st.data_editor(
+                [{"Remove": False, "Invoice number": references[key][0], "PDF": references[key][1]} for key in ordered],
+                hide_index=True, height=220, disabled=["Invoice number", "PDF"],
+                column_config={"Remove": st.column_config.CheckboxColumn("✕ Remove", help="Mark this PDF for removal.")},
+                key=f"invoice_removal_{table_key}",
+            )
+            selected = [key for key, row in zip(ordered, rows) if row["Remove"]]
+            if st.button("Remove selected invoices", key="remove_invoices", disabled=not selected):
+                for key in selected:
+                    reviews.pop(key, None)
+                st.session_state.pop("open_pdf_preview", None)
+                st.session_state.pop("invoice_review_to_open", None)
+                st.rerun()
 
     if results := st.session_state.get("invoice_upload_results"):
         statuses = Counter(row["Status"] for row in results)
@@ -1842,12 +2026,13 @@ def apply_demurrage_overlaps(demurrage_rows, evidence, config):
                 row["overlap_adjustment"] = row.get("overlap_adjustment", 0) + overlap["cost"]
 
 
-def show_invoice_review(ap_details, export, reviews, section):
+def show_invoice_review(ap_details, export, reviews, section, config):
     month_filter = st.container()
     dashboard = st.container()
     client_grid = st.container()
     headline_details = st.container()
     disputes = st.container()
+    workspace = st.container()
     breakdown = st.container()
     for key, review in reviews.items():
         if (review["invoice_type"] or "").casefold() == CREDIT_MEMO_TYPE.casefold() and not review["invoice"]:
@@ -1857,7 +2042,6 @@ def show_invoice_review(ap_details, export, reviews, section):
                 }
 
     ap_invoices = st.session_state.get("ap_export", {}).get("invoices")
-    config = load_config()
     period = config["dashboard"]
     first, last = period["default_from"], period["default_to"]
     default_months = [
@@ -2039,7 +2223,7 @@ def show_invoice_review(ap_details, export, reviews, section):
         month_filter.caption(f"Invoices with unverified charges omitted in whole or in part: {pending_invoices}.")
     with dashboard:
         summaries = show_dashboard(
-            charge_rows, visible_ap, ap_booked, selected_months, breakdown,
+            charge_rows, visible_ap, selected_months, breakdown,
             pdf_amounts, ap_only_amounts, jobs, client_billing,
         )
     if section in ("Dashboard", "Client billing") and (reviews or ap_invoices):
@@ -2055,116 +2239,125 @@ def show_invoice_review(ap_details, export, reviews, section):
             show_client_billing(contract, jobs, client_billing, month)
     headline_detail = st.session_state.get("headline_detail")
     invoice_type = st.session_state.get("invoice_charge_type", "All charges")
-    if headline_detail == "billed" or section in ("Invoices", "Barges"):
+    if section in ("Invoices", "Barges", "AP Problems"):
         invoice_groups = group_invoice_charges({
             label: charge_rows[kind] for kind, (label, _, _) in CHARGE_CHECKS.items()
         } | {FUEL_ESCALATOR: charge_rows[FUEL_ESCALATOR]})
     else:
         invoice_groups = ()
-    if headline_detail:
+    if headline_detail == "ap_only":
         with headline_details:
             show_billed_sources(
                 headline_detail, visible_reviews.values(), pdf_amounts, visible_ap or {},
                 ap_only_amounts, invoice_groups,
             )
-    if section == "Disputes" or st.session_state["show_dispute_details"]:
+    if section == "Disputes":
         with disputes:
             st.subheader("Disputes")
             show_dispute_details(charge_rows, summaries)
     if row := st.session_state.pop("invoice_review_to_open", None):
         show_charge_review(row)
-    if section == "Invoices":
-        invoice_type = st.radio(
-            "Charge type",
-            options=["All charges", *CHARGE_CHECKS, FUEL_ESCALATOR, CREDIT_MEMO_TYPE],
-            format_func=lambda kind: CHARGE_CHECKS[kind][0] if kind in CHARGE_CHECKS else kind,
-            horizontal=True,
-            key="invoice_charge_type",
-        )
-    else:
-        # Preserve the invoice filter while its widget is off screen.
-        st.session_state["invoice_charge_type"] = invoice_type
-    if section == "AP Problems":
-        show_ap_problems(visible_ap, matched, ap_only_amounts, missing_ap, ap_sections)
-        return
-    if section in ("Dashboard", "Client billing", "Disputes"):
-        if section == "Dashboard" and not reviews and ap_invoices is None:
-            st.info("Upload invoice PDFs or an AP export in the sidebar to begin.")
-        return
-    if section == "Invoices" and invoice_type == CREDIT_MEMO_TYPE:
-        show_credit_memos(visible_reviews.values(), applied_memos)
-        return
-    if section == "Barges" or invoice_type == "All charges":
-        if section == "Barges":
-            show_barge_overview(invoice_groups)
+    with workspace:
+        if section == "Invoices":
+            invoice_type = st.radio(
+                "Invoice view",
+                options=["All charges", "Billed sources", *CHARGE_CHECKS, FUEL_ESCALATOR, CREDIT_MEMO_TYPE],
+                format_func=lambda kind: CHARGE_CHECKS[kind][0] if kind in CHARGE_CHECKS else kind,
+                horizontal=True,
+                key="invoice_charge_type",
+            )
         else:
-            show_invoice_overview(invoice_groups, visible_ap)
-        return
-    if invoice_type == FUEL_ESCALATOR:
-        label = FUEL_ESCALATOR
-        empty_message = "Add Freight invoices with Escalator lines to see them here."
-    else:
-        label = CHARGE_CHECKS[invoice_type][0]
-        empty_message = f"Add {label} invoices to see them here."
-    rows = charge_rows[invoice_type]
-    if rows:
-        show_batch_charges(rows, label)
-    else:
-        st.info(f"No {label} invoices for the selected months." if selected_months else empty_message)
-    if amounts := summaries.get(invoice_type, {}).get("unchecked"):
-        with st.expander(f"{label} invoices awaiting a check ({len(amounts)})"):
-            for number, amount in amounts.items():
-                st.text(number if invoice_type == FREIGHT_TYPE else f"{number} · AP amount {format_usd(amount)}")
-    if not visible_reviews or invoice_type == FUEL_ESCALATOR:
-        return
+            # Preserve the invoice filter while its widget is off screen.
+            st.session_state["invoice_charge_type"] = invoice_type
+        if section == "AP Problems":
+            show_ap_problems(visible_ap, matched, ap_only_amounts, missing_ap, ap_sections)
+            if visible_ap:
+                show_ap_invoice_comparison(invoice_groups, visible_ap)
+            return
+        if section in ("Dashboard", "Client billing", "Disputes"):
+            if section == "Dashboard" and not reviews and ap_invoices is None:
+                st.info("Upload invoice PDFs or an AP export in the sidebar to begin.")
+            return
+        if section == "Invoices" and invoice_type == "Billed sources":
+            show_billed_sources(
+                "billed", visible_reviews.values(), pdf_amounts, visible_ap or {}, ap_only_amounts, invoice_groups,
+            )
+            return
+        if section == "Invoices" and invoice_type == CREDIT_MEMO_TYPE:
+            show_credit_memos(visible_reviews.values(), applied_memos)
+            return
+        if section == "Barges" or invoice_type == "All charges":
+            if section == "Barges":
+                show_barge_overview(invoice_groups)
+            else:
+                show_invoice_overview(invoice_groups)
+            return
+        if invoice_type == FUEL_ESCALATOR:
+            label = FUEL_ESCALATOR
+            empty_message = "Add Freight invoices with Escalator lines to see them here."
+        else:
+            label = CHARGE_CHECKS[invoice_type][0]
+            empty_message = f"Add {label} invoices to see them here."
+        rows = charge_rows[invoice_type]
+        if rows:
+            show_batch_charges(rows, label)
+        else:
+            st.info(f"No {label} invoices for the selected months." if selected_months else empty_message)
+        if amounts := summaries.get(invoice_type, {}).get("unchecked"):
+            with st.expander(f"{label} invoices awaiting a check ({len(amounts)})"):
+                for number, amount in amounts.items():
+                    st.text(number if invoice_type == FREIGHT_TYPE else f"{number} · AP amount {format_usd(amount)}")
+        if not visible_reviews or invoice_type == FUEL_ESCALATOR:
+            return
 
-    labels = {}
-    for key, review in visible_reviews.items():
-        if review["invoice_type"] == CREDIT_MEMO_TYPE:
-            continue
-        if review["invoice_type"] in CHARGE_CHECKS and review["invoice_type"] != invoice_type:
-            continue
-        result = review["extraction"]
-        filename = result["filename"]
-        invoice = review["invoice"]
-        labels[key] = f"{invoice['number']} · {filename}" if invoice else filename
-        if result.get("used_ocr"):
-            labels[key] += " · OCR"
-    if not labels:
-        return
-    counts = Counter(labels.values())
-    selected = st.selectbox(
-        "View an invoice",
-        options=list(labels),
-        index=None,
-        placeholder="Select an invoice",
-        format_func=lambda key: f"{labels[key]} ({key[1][:8]})" if counts[labels[key]] > 1 else labels[key],
-        key=f"selected_invoice_{label.lower()}",
-    )
-    if selected is not None:
-        review = visible_reviews[selected]
-        show_invoice(review["invoice_type"], review["invoice"], review.get("checked_lines"))
-        preview = document_review_row(review, "")
-        charge = next(
-            (row for row in charge_rows.get(invoice_type, ()) if row.get("review_id") == preview["review_id"]),
-            None,
+        labels = {}
+        for key, review in visible_reviews.items():
+            if review["invoice_type"] == CREDIT_MEMO_TYPE:
+                continue
+            if review["invoice_type"] in CHARGE_CHECKS and review["invoice_type"] != invoice_type:
+                continue
+            result = review["extraction"]
+            filename = result["filename"]
+            invoice = review["invoice"]
+            labels[key] = f"{invoice['number']} · {filename}" if invoice else filename
+            if result.get("used_ocr"):
+                labels[key] += " · OCR"
+        if not labels:
+            return
+        counts = Counter(labels.values())
+        selected = st.selectbox(
+            "View an invoice",
+            options=list(labels),
+            index=None,
+            placeholder="Select an invoice",
+            format_func=lambda key: f"{labels[key]} ({key[1][:8]})" if counts[labels[key]] > 1 else labels[key],
+            key=f"selected_invoice_{label.lower()}",
         )
-        if charge:
-            show_pdf_issues(charge, charge["issue_lines"], extraction=review["extraction"])
-        else:
-            if upload_issues := review.get("upload_issues"):
-                st.warning(" ".join(upload_issues))
-            show_pdf_on_request(preview, [], extraction=review["extraction"])
+        if selected is not None:
+            review = visible_reviews[selected]
+            show_invoice(review["invoice_type"], review["invoice"], review.get("checked_lines"))
+            preview = document_review_row(review, "")
+            charge = next(
+                (row for row in charge_rows.get(invoice_type, ()) if row.get("review_id") == preview["review_id"]),
+                None,
+            )
+            if charge:
+                show_pdf_issues(charge, charge["issue_lines"], extraction=review["extraction"])
+            else:
+                if upload_issues := review.get("upload_issues"):
+                    st.warning(" ".join(upload_issues))
+                show_pdf_on_request(preview, [], extraction=review["extraction"])
 
 
 st.set_page_config(page_title="Barge Invoice Review", page_icon="📄", layout="wide", initial_sidebar_state="expanded")
 st.title("Barge Invoice Review")
 navigation, export = st.columns([4, 1], vertical_alignment="bottom")
 section = navigation.radio(
-    "Workspace", ["Dashboard", "Invoices", "Disputes", "Barges", "AP Problems", "Client billing"],
+    "Workspace", ["Dashboard", "Disputes", "Client billing", "AP Problems", "Invoices", "Barges"],
     horizontal=True, key="review_section", on_change=st.session_state.update,
-    args=({"headline_detail": None, "show_dispute_details": False},),
+    args=({"headline_detail": None},),
 )
+st.session_state["show_dispute_details"] = section == "Disputes"
 
 if "invoice_reviews" not in st.session_state:
     sources = tuple((str(path), path.stat().st_mtime_ns) for path in sorted((DATA_DIR / "invoices").glob("*.pdf")))
@@ -2172,6 +2365,7 @@ if "invoice_reviews" not in st.session_state:
     st.session_state["invoice_reviews"] = reviews
     st.session_state["bundled_invoice_errors"] = bundled_invoice_errors
 reviews = st.session_state["invoice_reviews"]
+config = load_config()
 with st.sidebar:
     show_invoice_upload(reviews)
     for filename, error in st.session_state.get("bundled_invoice_errors", []):
@@ -2179,6 +2373,7 @@ with st.sidebar:
     show_ap_export()
     ap_details = st.container()
     show_notice_upload()
+    show_contract_rules(config)
 
     with st.expander("EIA diesel index"):
         st.caption(f"{INDEX_YEAR} Gulf Coast No. 2 diesel retail prices")
@@ -2200,4 +2395,4 @@ with st.sidebar:
                 hide_index=True,
             )
 
-show_invoice_review(ap_details, export, reviews, section)
+show_invoice_review(ap_details, export, reviews, section, config)

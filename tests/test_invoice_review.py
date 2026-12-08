@@ -24,17 +24,22 @@ from core.results_export import export_results
 
 
 def review_tables(app):
-    return [table for table in app.main.dataframe if "Client job" not in table.value.columns]
+    return [table for table in app.main.dataframe
+            if not {"Client job", "AP InvTotal − calculated"}.intersection(table.value.columns)]
+
+
+def queue_review_click(states, table, row):
+    event = states.widgets.add()
+    event.id = table.proto.button_click_widgets["Action"]
+    event.string_trigger_value.data = json.dumps({"row": row, "label": "Review"})
 
 
 def click_pdf_preview(app, table, row):
     next(button for button in app.button if str(button.key).startswith("pdf_preview_")).click()
     current = app._tree.get_widget_states()
-    # Replay the row event first because AppTest runs the whole script for a dialog button.
+    # Replay the review click first because AppTest runs the whole script for a dialog button.
     states = type(current)()
-    selection = states.widgets.add()
-    selection.id = table.proto.id
-    selection.string_value = json.dumps({"selection": {"rows": [row]}})
+    queue_review_click(states, table, row)
     states.widgets.extend(current.widgets)
     app._run(states)
 
@@ -108,6 +113,32 @@ class InvoiceReviewTest(TestCase):
             self.assertEqual(len(app.session_state["invoice_reviews"]), 2)
             self.assertIn("2026-09", app.multiselect(key="invoice_months").value)
 
+            def listed_pdfs():
+                manager = next(panel for panel in app.sidebar.expander if panel.label == "View invoices (add/remove)")
+                self.assertFalse(manager.get("file_uploader"))
+                self.assertNotIn("Add invoices", [button.label for button in manager.button])
+                return manager.dataframe[0].value["PDF"].tolist() if manager.dataframe else []
+
+            self.assertEqual(listed_pdfs(), ["bundled.pdf", "new.pdf"])
+
+            def remove_pdfs(*filenames):
+                editor = next(table for table in app.sidebar.dataframe if table.key and table.key.startswith("invoice_removal_"))
+                self.assertTrue(app.sidebar.button(key="remove_invoices").proto.disabled)
+                app.session_state[editor.key] = {
+                    "edited_rows": {index: {"Remove": True} for index, name in enumerate(listed_pdfs()) if name in filenames},
+                    "added_rows": [], "deleted_rows": [],
+                }
+                app.run()
+                self.assertTrue(all(filename in listed_pdfs() for filename in filenames))
+                self.assertFalse(app.sidebar.button(key="remove_invoices").proto.disabled)
+                app.sidebar.button(key="remove_invoices").click().run()
+                self.assertFalse(app.exception)
+                self.assertTrue(all(filename not in listed_pdfs() for filename in filenames))
+
+            remove_pdfs("new.pdf")
+            self.assertEqual(listed_pdfs(), ["bundled.pdf"])
+            self.assertNotIn("2026-09", app.multiselect(key="invoice_months").value)
+
             fresh = AppTest.from_file(app_path).run()
             self.assertFalse(fresh.exception)
             self.assertEqual(read.call_count, 2)
@@ -119,6 +150,13 @@ class InvoiceReviewTest(TestCase):
             upload(app, "ap_export_upload", [])
             self.assertEqual(billable(app), "$600.00")
             self.assertEqual(list(app.session_state["ap_export"]["invoices"]), ["DA-BUNDLE"])
+            next(button for button in app.button if button.label == "Add invoices").click().run()
+            self.assertEqual(listed_pdfs(), ["bundled.pdf", "new.pdf"])
+            remove_pdfs("bundled.pdf", "new.pdf")
+            self.assertEqual(listed_pdfs(), [])
+            self.assertTrue((invoices / "bundled.pdf").is_file())
+            self.assertEqual(next(metric.value for metric in app.metric if metric.label == "Can’t check"), "$600.00")
+            self.assertEqual(len(fresh.session_state["invoice_reviews"]), 1)
 
     def test_export_ap_problems_from_dashboard_without_invoice_pdfs(self):
         app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
@@ -170,8 +208,20 @@ class InvoiceReviewTest(TestCase):
         months = app.multiselect(key="invoice_months")
         self.assertEqual(months.value, ["2026-06", "2026-07", "2026-08"])
         self.assertEqual(app.main.dataframe[0].value.columns.tolist(), [
-            "Client job", "June 2026", "July 2026", "August 2026", "Total",
+            "Client job", "June 2026", "July 2026", "August 2026", "Total", "Billing rule",
         ])
+        rules = app.main.dataframe[0].value["Billing rule"].tolist()
+        self.assertIn("cost plus 10%", rules[0])
+        self.assertIn("within 7 days of destination release", rules[1])
+        self.assertIn("$4.655–$5.145/gal, 40,000-ton cap", rules[1])
+        self.assertEqual(rules[2], "Lump sum. No pass-through charges.")
+        contract_rules = next(panel for panel in app.sidebar.expander if panel.label == "Contract rules")
+        self.assertFalse(contract_rules.proto.expanded)
+        freight, fuel, idle = [table.value for table in contract_rules.dataframe]
+        self.assertEqual(freight["USD/ton"].tolist(), ["18.40", "19.85", "16.65", "12.90"])
+        self.assertEqual(fuel["Gal/ton"].tolist(), ["1.75", "1.40"])
+        self.assertEqual(idle[["Free days", "USD/day"]].values.tolist(), [[8, "300.00"], [0, "400.00"]])
+        self.assertTrue(any("24-hour blocks" in caption.value for caption in contract_rules.caption))
         billed = {metric.label: metric.value for metric in app.metric}
         self.assertEqual(billed["Total Pelican billed"], "$200.00")
         self.assertEqual(billed["Can’t check"], "$200.00")
@@ -181,7 +231,7 @@ class InvoiceReviewTest(TestCase):
         self.assertEqual(app.multiselect(key="invoice_months").value, [])
         billed = {metric.label: metric.value for metric in app.metric}
         self.assertEqual(billed["Total Pelican billed"], "$500.00")
-        self.assertEqual(billed["Total Pelican billed · AP export"], "$500.00")
+        self.assertEqual(billed["Can’t check"], "$500.00")
 
     def test_lump_sum_job_keeps_vendor_charges_and_bills_client_zero(self):
         text = (
@@ -202,6 +252,10 @@ class InvoiceReviewTest(TestCase):
         grid = app.main.dataframe[0]
         tensas = grid.value.loc[grid.value["Client job"] == "Tensas · 3120.001"].iloc[0]
         self.assertEqual((tensas["July 2026"], tensas["Total"]), ("$0.00", "$0.00"))
+        self.assertIn("Select an amount marked ›", " ".join(caption.value for caption in app.caption))
+        styler = grid.proto.arrow_data.styler
+        self.assertFalse(styler.styles)
+        self.assertIn("$0.00 ›".encode(), styler.display_values)
         self.assertEqual(next(metric.value for metric in app.metric if metric.label == "Total Pelican billed"), "$400.00")
 
         states = app._tree.get_widget_states()
@@ -211,12 +265,14 @@ class InvoiceReviewTest(TestCase):
         app._run(states)
         self.assertFalse(app.exception)
         self.assertEqual(app.radio(key="review_section").value, "Client billing")
+        self.assertEqual(app.selectbox(key="client_breakdown_picker").value, (2, "July 2026"))
         self.assertEqual(next(metric.value for metric in app.metric if metric.label == "Total to bill client"), "$0.00")
         self.assertIn("Tensas · Job 3120.001 · Contract 51233", [caption.value for caption in app.caption])
+        self.assertIn("Lump sum. No pass-through charges.", [caption.value for caption in app.caption])
         headings = [heading.value for heading in app.main.subheader]
         self.assertIn("Client billing", headings)
-        self.assertNotIn("Upload invoice PDFs", headings)
-        self.assertIn("Upload invoice PDFs", [heading.value for heading in app.sidebar.subheader])
+        self.assertNotIn("View invoices (add/remove)", headings)
+        self.assertIn("View invoices (add/remove)", [panel.label for panel in app.sidebar.expander])
         app.radio(key="review_section").set_value("Dashboard").run()
         app.selectbox(key="client_breakdown_picker").set_value((2, "Total")).run()
         app.button(key="open_client_amount").click().run()
@@ -230,6 +286,7 @@ class InvoiceReviewTest(TestCase):
         )
         demurrage = (
             "Type: All Purpose Demurrage\nNumber: DA-TRIP\nDate: 07/05/26\nContract No.: 51207\n"
+            "BAR2 Riverbend 06/07 07:00 06/10 07:00 06/20 07:00 06/25 07:00 3 5 8 8 0 $300.00 $0.00\n"
             "BAR1 Riverbend 06/07 07:00 06/10 07:00 06/20 07:00 06/27 07:00 3 7 10 8 2 $300.00 $600.00\n"
             "Total: $600.00"
         )
@@ -249,6 +306,7 @@ class InvoiceReviewTest(TestCase):
         app.multiselect(key="invoice_months").set_value(["2026-07"])
         app.main.radio(key="review_section").set_value("Disputes").run()
         self.assertFalse(app.exception)
+        self.assertTrue(app.toggle(key="show_dispute_details").value)
         disputes, = review_tables(app)
         self.assertEqual(app.multiselect(key="invoice_months").value, ["2026-07"])
         self.assertNotIn("Dashboard totals", [panel.label for panel in app.expander])
@@ -266,6 +324,25 @@ class InvoiceReviewTest(TestCase):
         app.multiselect(key="invoice_months").set_value([]).run()
         metrics = {metric.label: metric.value for metric in app.metric}
         self.assertEqual(metrics["Billable to clients"], "$1,320.00")
+        app.main.radio(key="review_section").set_value("Client billing").run()
+        self.assertFalse(app.toggle(key="show_dispute_details").value)
+
+        app.main.radio(key="review_section").set_value("Invoices").run()
+        overview, = review_tables(app)
+        states = app._tree.get_widget_states()
+        queue_review_click(states, overview, 0)
+        app._run(states)
+        charges, = [table.value for table in app.dataframe if "Barge" in table.value.columns and "Reason" in table.value.columns]
+        self.assertEqual(charges["Barge"].tolist(), ["BAR1", "BAR2"])
+        self.assertEqual(charges["Status"].tolist(), ["Dispute", "Accept"])
+        self.assertEqual(charges["Dispute"].tolist(), ["$600.00", "$0.00"])
+        self.assertIn("53 hours before Fleet Out", charges["Reason"].iloc[0])
+        self.assertEqual(charges["Reason"].iloc[1], "0 billable days at $300.00/day.")
+        metrics = {metric.label: metric.value for metric in app.metric}
+        self.assertEqual((metrics["Billed"], metrics["Owed"], metrics["Dispute"]), ("$600.00", "$0.00", "$600.00"))
+        calculation, = [panel for panel in app.expander if panel.label.startswith("Demurrage calculation")]
+        self.assertFalse(calculation.proto.expanded)
+        self.assertFalse(app.exception)
 
     def test_upload_validation_keeps_first_invoice_and_reports_each_file(self):
         storage = (
@@ -325,10 +402,12 @@ class InvoiceReviewTest(TestCase):
             self.assertEqual(invoices.value["Status"].tolist(), ["Matches contract", "Needs review", "Needs review"])
             self.assertEqual(len(list(Path(output).iterdir())), 3)
             app.toggle(key="show_dispute_details").set_value(True).run()
-            disputes, _ = review_tables(app)
+            self.assertEqual(app.main.radio(key="review_section").value, "Disputes")
+            disputes, = review_tables(app)
             self.assertEqual(disputes.value["Status"].tolist(), ["Needs review", "Needs review"])
             self.assertIn("Missing date.", disputes.value["Reason"].iloc[0])
             app.toggle(key="show_dispute_details").set_value(False).run()
+            self.assertEqual(app.main.radio(key="review_section").value, "Dashboard")
             app.session_state["ap_export"] = {
                 "invoices": {"DS-TEST": {
                     "number": "DS-TEST", "date": date(2026, 7, 5), "total": Decimal("400"),
@@ -377,19 +456,19 @@ class InvoiceReviewTest(TestCase):
             }
             app.run()
             self.assertEqual(app.main.radio(key="review_section").options, [
-                "Dashboard", "Invoices", "Disputes", "Barges", "AP Problems", "Client billing",
+                "Dashboard", "Disputes", "Client billing", "AP Problems", "Invoices", "Barges",
             ])
             app.main.radio(key="review_section").set_value("Invoices").run()
             self.assertEqual(app.radio(key="invoice_charge_type").value, "All charges")
             breakdown, = [panel for panel in app.expander if panel.label == "Charge breakdown"]
             self.assertFalse(breakdown.proto.expanded)
-            self.assertEqual(len(breakdown.metric), 16)
+            self.assertEqual(len(breakdown.metric), 14)
             self.assertEqual([metric.label for metric in app.main.metric[:4]], [
                 "Total Pelican billed", "To dispute", "Can’t check", "Billable to clients",
             ])
             metrics = {metric.label: metric.value for metric in app.metric}
-            self.assertEqual(metrics["Total Pelican billed · AP export"], "—")
-            self.assertEqual(metrics["Total difference · AP − calculated"], "—")
+            self.assertIn("Owed per contract", metrics)
+            self.assertNotIn("Total difference · AP − calculated", metrics)
             self.assertEqual(app.toggle(key="show_dispute_details").label, "Review disputes")
             app.radio(key="invoice_charge_type").set_value(FREIGHT_TYPE).run()
             freight, = review_tables(app)
@@ -411,9 +490,7 @@ class InvoiceReviewTest(TestCase):
                 app.radio(key="invoice_charge_type").set_value(kind).run()
                 grid, = review_tables(app)
                 states = app._tree.get_widget_states()
-                selection = states.widgets.add()
-                selection.id = grid.proto.id
-                selection.string_value = json.dumps({"selection": {"rows": [0]}})
+                queue_review_click(states, grid, 0)
                 with (
                     patch("pdfplumber.open") as source,
                     patch("core.pdf_preview.render_pdf_page", return_value=Image.new("RGB", (20, 20))) as render,
@@ -451,7 +528,7 @@ class InvoiceReviewTest(TestCase):
                 patch("core.results_export.export_results", wraps=export_results) as write,
             ):
                 app.toggle(key="show_dispute_details").set_value(True).run()
-                details, fuel = review_tables(app)
+                details, = review_tables(app)
                 workbook = load_workbook(BytesIO(export_results(*write.call_args.args)))
                 exported_reason = workbook["Invoice lines"]["G3"].value
                 self.assertEqual(details.value["Reason"].iloc[0], exported_reason)
@@ -466,16 +543,19 @@ class InvoiceReviewTest(TestCase):
             self.assertIn("1 invoice", [caption.value for caption in app.caption])
 
             states = app._tree.get_widget_states()
-            selection = states.widgets.add()
-            selection.id = details.proto.id
-            selection.string_value = json.dumps({"selection": {"rows": [0]}})
+            queue_review_click(states, details, 0)
             with (
                 patch("pdfplumber.open") as document,
                 patch("core.pdf_preview.render_pdf_page", return_value=Image.new("RGB", (20, 20))) as render,
             ):
                 document.return_value.__enter__.return_value.pages = [page]
                 app._run(states)
+                self.assertNotIn("#### Contract check", [item.value for item in app.markdown])
                 click_pdf_preview(app, review_tables(app)[0], 0)
+                checks = [item.value.replace("\\$", "$") for item in app.markdown]
+                self.assertIn("#### Contract check", checks)
+                self.assertTrue(any("($4.606 − $2.50) × 1.75 = $3.69/ton" in check for check in checks))
+                self.assertTrue(any("The invoice shows $3.70/ton" in check for check in checks))
                 render.assert_called_once_with(page, [
                     (30, 50, 250, 60), (30, 90, 250, 100), (30, 70, 250, 80), (30, 110, 250, 120),
                 ])
@@ -493,8 +573,7 @@ class InvoiceReviewTest(TestCase):
             self.assertEqual(metrics["Total billed · uploaded PDFs"], "—")
             self.assertEqual(metrics["Total Pelican billed"], "—")
             self.assertEqual(metrics["Can’t check"], "$0.00")
-            self.assertEqual(metrics["Total Pelican billed · AP export"], "$66,300.00")
-            self.assertEqual(metrics["Total difference · AP − calculated"], "—")
+            self.assertEqual(metrics["Owed per contract"], "—")
             self.assertEqual(app.session_state["freight_by_barge"], {})
             app.multiselect(key="invoice_months").set_value([]).run()
             self.assertEqual(len(review_tables(app)), 1)
@@ -527,24 +606,23 @@ class InvoiceReviewTest(TestCase):
             app.multiselect(key="invoice_months").set_value(["2026-07", "2026-09"])
             app.radio(key="invoice_charge_type").set_value("All charges").run()
             invoices, = review_tables(app)
-            self.assertEqual(invoices.value["Invoice number"].tolist(), ["DS-TEST", "FR-TEST"])
-            self.assertEqual(invoices.value["Billed total"].tolist(), ["$400.00", "$66,300.00"])
-            self.assertEqual(invoices.value["Dispute · provisional"].tolist(), ["$0.00", "$60.00"])
-            self.assertEqual(invoices.value["AP InvTotal"].tolist(), ["$390.00", "$66,300.00"])
-            self.assertEqual(invoices.value["AP InvTotal − calculated"].tolist(), ["$-10.00", "$60.00"])
+            self.assertEqual(invoices.value.columns.tolist(), [
+                "Action", "Invoice number", "Invoice date", "Billed total", "Owed", "Dispute", "Status", "PDF",
+            ])
+            self.assertEqual(invoices.value["Action"].tolist(), ["Review", "Review"])
+            self.assertIn("Action", invoices.proto.button_click_widgets)
+            self.assertEqual(json.loads(invoices.proto.columns)["Action"]["width"], 64)
+            self.assertEqual(invoices.value["Invoice number"].tolist(), ["FR-TEST", "DS-TEST"])
+            self.assertEqual(invoices.value["Billed total"].tolist(), ["$66,300.00", "$400.00"])
+            self.assertEqual(invoices.value["Owed"].tolist(), ["$66,240.00", "$400.00"])
+            self.assertEqual(invoices.value["Dispute"].tolist(), ["$60.00", "$0.00"])
             metrics = {metric.label: metric.value for metric in app.metric}
             self.assertEqual(metrics["Total billed · uploaded PDFs"], "$66,700.00")
-            self.assertEqual(metrics["Total Pelican billed · AP export"], "$390.00")
-            self.assertEqual(metrics["Total calculated · checked charges"], "$66,640.00")
-            self.assertEqual(metrics["Total difference · AP − calculated"], "$-66,250.00")
-            self.assertEqual(metrics["AP InvTotal · compared"], "$66,690.00")
-            self.assertEqual(metrics["Calculated · compared"], "$66,640.00")
-            self.assertEqual(metrics["AP InvTotal − calculated"], "$50.00")
+            self.assertEqual(metrics["Owed per contract"], "$66,640.00")
+            self.assertNotIn("AP InvTotal · compared", metrics)
 
             states = app._tree.get_widget_states()
-            selection = states.widgets.add()
-            selection.id = invoices.proto.id
-            selection.string_value = json.dumps({"selection": {"rows": [1]}})
+            queue_review_click(states, invoices, 0)
             with (
                 patch("pdfplumber.open") as source,
                 patch("core.pdf_preview.render_pdf_page", return_value=Image.new("RGB", (20, 20))) as render,
@@ -552,7 +630,7 @@ class InvoiceReviewTest(TestCase):
                 source.return_value.__enter__.return_value.pages = [page]
                 app._run(states)
                 render.assert_not_called()
-                click_pdf_preview(app, review_tables(app)[0], 1)
+                click_pdf_preview(app, review_tables(app)[0], 0)
                 render.assert_called_once_with(page, [(30, 50, 250, 60), (30, 90, 250, 100),
                                                       (30, 70, 250, 80), (30, 110, 250, 120)])
 
@@ -560,15 +638,16 @@ class InvoiceReviewTest(TestCase):
             self.assertEqual(len(app.radio), 1)
             barges, = review_tables(app)
             self.assertEqual(barges.value["Barge"].tolist(), ["BAR1", "BAR2"])
+            self.assertEqual(barges.value["Contract number"].tolist(), ["51207", "51207"])
             self.assertEqual(barges.value["Storage billed"].tolist(), ["$400.00", "—"])
             self.assertEqual(barges.value["Fuel Escalator billed"].tolist(), ["$5,550.00", "$5,550.00"])
 
             states = app._tree.get_widget_states()
-            selection = states.widgets.add()
-            selection.id = barges.proto.id
-            selection.string_value = json.dumps({"selection": {"rows": [0]}})
+            queue_review_click(states, barges, 0)
             app._run(states)
             self.assertTrue(app.get("dialog"))
+            details = next(table.value for table in app.dataframe if "Matching invoices" in table.value)
+            self.assertEqual(details["Contract number"].unique().tolist(), ["51207"])
             self.assertEqual(
                 app.selectbox(key="barge_source_BAR1").options,
                 ["DS-TEST · storage.pdf", "FR-TEST · freight.pdf"],
@@ -576,9 +655,7 @@ class InvoiceReviewTest(TestCase):
 
             app.selectbox(key="barge_source_BAR1").set_value("test")
             states = app._tree.get_widget_states()
-            selection = states.widgets.add()
-            selection.id = review_tables(app)[0].proto.id
-            selection.string_value = json.dumps({"selection": {"rows": [0]}})
+            queue_review_click(states, review_tables(app)[0], 0)
             with (
                 patch("pdfplumber.open") as source,
                 patch("core.pdf_preview.render_pdf_page", return_value=Image.new("RGB", (20, 20))) as render,
@@ -598,10 +675,10 @@ class InvoiceReviewTest(TestCase):
             app.session_state["ap_export"]["invoices"]["DS-TEST"]["entry_totals"][(1, 2)] = Decimal("395")
             with patch("core.eia.load_index", return_value={}):
                 app.multiselect(key="invoice_months").set_value(["2026-07", "2026-09"])
-                app.radio(key="review_section").set_value("Invoices").run()
-            invoices, = review_tables(app)
-            self.assertEqual(invoices.value["AP InvTotal"].tolist(), ["Conflicting totals", "$66,300.00"])
-            self.assertEqual(invoices.value["AP InvTotal − calculated"].tolist(), ["—", "—"])
+                app.radio(key="review_section").set_value("AP Problems").run()
+            comparison = next(table.value for table in app.main.dataframe if "AP InvTotal − calculated" in table.value)
+            self.assertEqual(comparison["AP InvTotal"].tolist(), ["Conflicting totals", "$66,300.00"])
+            self.assertEqual(comparison["AP InvTotal − calculated"].tolist(), ["—", "—"])
             self.assertFalse(any(metric.label == "AP InvTotal · compared" for metric in app.metric))
 
             app.session_state["ap_export"]["invoices"]["DS-MISSING"] = {
@@ -657,7 +734,7 @@ class InvoiceReviewTest(TestCase):
             metrics = {metric.label: metric.value for metric in app.metric}
             self.assertEqual(metrics["Billable to clients"], total.value)
             grid = app.main.dataframe[0].value
-            self.assertEqual(grid.columns.tolist(), ["Client job", "July 2026", "September 2026", "Total"])
+            self.assertEqual(grid.columns.tolist(), ["Client job", "July 2026", "September 2026", "Total", "Billing rule"])
             self.assertEqual(grid["Client job"].tolist(), [
                 "Sabine Pass · 3108.002", "Ascension · 3115.006", "Tensas · 3120.001", "Total",
             ])
@@ -668,11 +745,18 @@ class InvoiceReviewTest(TestCase):
             self.assertIn("2 from PDFs + 1 from AP, after credits", [caption.value for caption in app.caption])
 
             app.button(key="view_billed_invoices").click().run()
-            _, source_rows = review_tables(app)
+            self.assertEqual(app.radio(key="review_section").value, "Invoices")
+            self.assertEqual(app.radio(key="invoice_charge_type").value, "Billed sources")
+            self.assertEqual(app.multiselect(key="invoice_months").value, ["2026-07", "2026-09"])
+            source_rows, = review_tables(app)
             self.assertEqual(source_rows.value["Billed amount"].tolist(), ["$66,300.00", "$400.00", "$400.00"])
             self.assertEqual(source_rows.value["Source"].tolist(), ["Invoice PDF", "Invoice PDF", "AP only"])
+            app.radio(key="invoice_charge_type").set_value("All charges").run()
+            invoices, = review_tables(app)
+            self.assertEqual(set(invoices.value["Invoice number"]), {"FR-TEST", "DS-TEST"})
+            app.radio(key="review_section").set_value("Dashboard").run()
             app.button(key="view_ap_only_invoices").click().run()
-            _, source_rows = review_tables(app)
+            source_rows, = review_tables(app)
             self.assertEqual(source_rows.value["Invoice number"].tolist(), ["DS-MISSING"])
             self.assertEqual(source_rows.value["Status"].tolist(), ["Can’t check"])
             app.radio(key="review_section").set_value("AP Problems").run()
@@ -688,6 +772,7 @@ class InvoiceReviewTest(TestCase):
             selection.id = app.main.dataframe[0].proto.id
             selection.string_value = json.dumps({"selection": {"cells": [[0, "July 2026"]]}})
             app._run(states)
+            self.assertEqual(app.selectbox(key="client_breakdown_picker").value, (0, "July 2026"))
             billable, = review_tables(app)
             self.assertEqual(billable.value["Invoice month"].tolist(), ["July 2026"])
             self.assertEqual(billable.value["Client total"].tolist(), ["$12,177.00"])
@@ -697,9 +782,7 @@ class InvoiceReviewTest(TestCase):
             self.assertEqual(app.multiselect(key="invoice_months").value, ["2026-07", "2026-09"])
 
             states = app._tree.get_widget_states()
-            selection = states.widgets.add()
-            selection.id = billable.proto.id
-            selection.string_value = json.dumps({"selection": {"rows": [0]}})
+            queue_review_click(states, billable, 0)
             app._run(states)
             self.assertFalse(any(select.label == "Source PDF" for select in app.selectbox))
             with (
@@ -714,7 +797,7 @@ class InvoiceReviewTest(TestCase):
 
             app.multiselect(key="invoice_months").set_value(["2026-09"]).run()
             self.assertEqual(next(metric.value for metric in app.metric if metric.label == "Total to bill client"), "$440.00")
-            self.assertEqual(app.main.dataframe[0].value.columns.tolist(), ["Client job", "September 2026", "Total"])
+            self.assertEqual(app.main.dataframe[0].value.columns.tolist(), ["Client job", "September 2026", "Total", "Billing rule"])
             app.multiselect(key="invoice_months").set_value(["2026-06"]).run()
             self.assertEqual(app.main.dataframe[0].value["June 2026"].tolist(), ["—", "—", "$0.00", "—"])
 
@@ -754,23 +837,22 @@ class InvoiceReviewTest(TestCase):
             app.main.radio(key="review_section").set_value("Invoices").run()
             invoices, = review_tables(app)
             self.assertEqual(invoices.value["Invoice number"].tolist(), ["DS-TEST"])
-            self.assertEqual(len(app.main.metric), 20)
+            self.assertEqual(len(app.main.metric), 18)
             app.radio(key="invoice_charge_type").set_value(STORAGE_TYPE).run()
             self.assertEqual(len(review_tables(app)), 1)
-            self.assertEqual(len(app.main.metric), 20)
+            self.assertEqual(len(app.main.metric), 18)
             grid = review_tables(app)[0]
             self.assertEqual(grid.value["Status"].tolist(), ["Matches contract"])
-            # AppTest exposes the grid data but requires a widget event for row selection.
+            # AppTest requires a widget event for button columns.
             states = app._tree.get_widget_states()
-            selection = states.widgets.add()
-            selection.id = grid.proto.id
-            selection.string_value = json.dumps({"selection": {"rows": [0]}})
+            queue_review_click(states, grid, 0)
             with patch("core.pdf_preview.render_pdf_page", wraps=render_pdf_page) as render:
                 app._run(states)
                 render.assert_not_called()
                 explanations = next(table.value for table in app.dataframe if "Reason" in table.value)
                 self.assertEqual(explanations["Reason"].tolist(), ["1 billable day at $400.00/day."])
                 click_pdf_preview(app, review_tables(app)[0], 0)
+                self.assertNotIn("#### Contract check", [item.value for item in app.markdown])
                 self.assertTrue(app.get("image"))
                 click_pdf_preview(app, review_tables(app)[0], 0)
                 render.assert_called_once()
@@ -794,16 +876,14 @@ class InvoiceReviewTest(TestCase):
             app.radio(key="invoice_charge_type").set_value("All charges").run()
             invoices, = review_tables(app)
             self.assertEqual(invoices.value["Invoice number"].tolist(), ["DS-TEST"])
-            self.assertEqual(invoices.value["Matching charge lines"].tolist(), [1])
-            self.assertEqual(invoices.value["Dispute · provisional"].tolist(), ["$0.00"])
+            self.assertEqual(invoices.value["Status"].tolist(), ["Matching charge kept"])
+            self.assertEqual(invoices.value["Dispute"].tolist(), ["$0.00"])
 
             page = SimpleNamespace(page_number=1, extract_text_lines=lambda **_: [{
                 "text": text.splitlines()[4], "x0": 30, "top": 50, "x1": 250, "bottom": 60,
             }])
             states = app._tree.get_widget_states()
-            selection = states.widgets.add()
-            selection.id = invoices.proto.id
-            selection.string_value = json.dumps({"selection": {"rows": [0]}})
+            queue_review_click(states, invoices, 0)
             with (
                 patch("pdfplumber.open") as source,
                 patch("core.pdf_preview.render_pdf_page", return_value=Image.new("RGB", (20, 20))) as render,
@@ -826,13 +906,13 @@ class InvoiceReviewTest(TestCase):
             reloaded.run()
             metrics = {metric.label: metric.value for metric in reloaded.metric}
             self.assertEqual(metrics["Total billed · uploaded PDFs"], "$800.00")
-            self.assertEqual(metrics["Total calculated · checked charges"], "$400.00")
+            self.assertEqual(metrics["Owed per contract"], "$400.00")
             self.assertEqual(metrics["To dispute"], "$400.00")
             reloaded.toggle(key="show_dispute_details").set_value(True).run()
-            disputes, _ = review_tables(reloaded)
+            disputes, = review_tables(reloaded)
             self.assertEqual(disputes.value["Invoice number"].tolist(), ["DS-LATER"])
             self.assertEqual(disputes.value.columns.tolist(), [
-                "Invoice number", "Charge type", "PDF", "Printed charge", "Owed", "Dispute amount", "Reason", "Status",
+                "Action", "Invoice number", "Charge type", "PDF", "Printed charge", "Owed", "Dispute amount", "Reason", "Status",
             ])
             self.assertEqual(disputes.value["Owed"].tolist(), ["$0.00"])
             self.assertEqual(disputes.value["Dispute amount"].tolist(), ["$400.00"])
@@ -852,13 +932,15 @@ class InvoiceReviewTest(TestCase):
                     "pages": [{"page": 1, "method": "text", "text": memo}],
                 },
             }
-            reloaded.multiselect(key="invoice_months").set_value(["2026-07", "2026-08"]).run()
+            reloaded.multiselect(key="invoice_months").set_value(["2026-07", "2026-08"])
+            reloaded.radio(key="review_section").set_value("Invoices").run()
             invoices, = review_tables(reloaded)
-            self.assertEqual(invoices.value["Matching charge lines"].tolist(), [0, 0])
-            self.assertEqual(invoices.value["Status"].tolist(), ["Duplicate credited", "Matches contract"])
+            self.assertEqual(invoices.value["Status"].tolist(), ["Duplicate charge covered by credit memo", "Matches contract"])
+            self.assertEqual(invoices.value["Billed total"].tolist(), ["$0.00", "$400.00"])
+            self.assertEqual(invoices.value["Owed"].tolist(), ["$0.00", "$400.00"])
             metrics = {metric.label: metric.value for metric in reloaded.metric}
             self.assertEqual(metrics["Total billed · uploaded PDFs"], "$800.00")
-            self.assertEqual(metrics["Total calculated · checked charges"], "$400.00")
+            self.assertEqual(metrics["Owed per contract"], "$400.00")
             self.assertEqual(metrics["To dispute"], "$0.00")
             with patch("core.results_export.export_results", wraps=export_results) as write:
                 reloaded.multiselect(key="invoice_months").set_value([]).run()

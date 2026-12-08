@@ -13,13 +13,16 @@ FUEL_ADJUSTMENT = "Fuel adjustment"
 ZERO = Decimal(0)
 
 
+def client_fuel_band(rules):
+    base, band = D(rules["base_price_p1"]), D(rules["band"])
+    return base, base * (1 - band), base * (1 + band)
+
+
 def summarize_client_fuel(reviews, contract, rules, index, months, excluded):
     first_day = date.fromisoformat(str(rules["cap_start"]))
     cap = remaining = D(rules["cap_tons"])
-    base = D(rules["base_price_p1"])
-    band = D(rules["band"])
+    base, lower, upper = client_fuel_band(rules)
     gallons = D(rules["gallons_per_ton"])
-    lower, upper = base * (1 - band), base * (1 + band)
     invoices = {}
     for review in reviews:
         invoice = review["invoice"]

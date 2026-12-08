@@ -10,7 +10,7 @@ from openpyxl import load_workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment
 
-from core.charges import charge_line_reason
+from core.charges import review_charge_line
 from core.dashboard import group_invoice_charges
 from core.parse_fields import DEMURRAGE_TYPE, STORAGE_TYPE
 
@@ -29,29 +29,10 @@ def invoice_line_results(charge_rows):
         needs_review = not lines
         for number, (row, line) in enumerate(lines, 1):
             billed = line["amount"]
-            source_line = line["source_line"]
-            expected = line[row["amount_field"]]
-            if line in row["duplicate_lines"]:
-                owed = Decimal(0)
-                original = row["repeat_matches"][source_line]["original"]
-                reason = f"Duplicate charge already billed on {original}."
-            elif memo := row["credit_memos"].get(source_line):
-                owed = billed
-                reason = f"Duplicate charge covered by credit memo {memo}."
-            elif row["status"] == "Needs review" or expected is None:
+            owed, reason = review_charge_line(row, line)
+            if owed is None:
                 needs_review = True
                 continue
-            else:
-                expected -= line.get("overlap_cost", 0)
-                owed = min(billed, expected)
-                if owed < billed:
-                    reason = charge_line_reason(line) if line["issues"] else "Billed amount exceeds the contract charge."
-                elif line["issues"]:
-                    reason = f"No overcharge. {charge_line_reason(line)}"
-                elif expected > billed:
-                    reason = "Billed amount is below the contract charge."
-                else:
-                    reason = charge_line_reason(line)
             decision = "Dispute" if owed < billed else "Accept"
             results.append((row["number"], number, line["barge"], billed, decision, owed, reason))
         pending += needs_review
